@@ -1,0 +1,171 @@
+# .github/workflows/release.yml
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BIN: myapp # Cargo のバイナリ名に合わせる
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup target add "$TARGET"
+          cargo build --release --locked --target "$TARGET"
+          mkdir -p out
+          tar -C "target/$TARGET/release" -czf "out/$BIN-$GITHUB_REF_NAME-$TARGET.tar.gz" "$BIN"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+
+  firmware:
+    runs-on: ubuntu-latest
+    env:
+      BIN: my-firmware
+    defaults:
+      run:
+        working-directory: firmware
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - { chip: esp32s3, target: xtensa-esp32s3-none-elf, flash: 8mb }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: esp-rs/xtensa-toolchain@ec6d36527049a7f4fb2cb0c1a644668c1bb8a2a4 # v1.7.0
+        with:
+          default: true
+          buildtargets: ${{ matrix.chip }}
+
+      - name: Install espflash
+        run: cargo +stable install espflash --version 4.7.0 --locked
+
+      - name: Build and create images
+        env:
+          CHIP: ${{ matrix.chip }}
+          TARGET: ${{ matrix.target }}
+          FLASH: ${{ matrix.flash }}
+        run: |
+          cargo build --release --locked --target "$TARGET"
+          elf="target/$TARGET/release/$BIN"
+          name="$BIN-$GITHUB_REF_NAME-$CHIP-$FLASH"
+          mkdir -p out
+          # 初回書き込み用: 0x0 に書く。NVS も上書きされる
+          espflash save-image --chip "$CHIP" --flash-size "$FLASH" \
+            --merge --skip-padding "$elf" "out/$name-full.bin"
+          # OTA 用: アプリのみ
+          espflash save-image --chip "$CHIP" --flash-size "$FLASH" \
+            "$elf" "out/$name-ota.bin"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.chip }}
+          path: firmware/out/*
+          if-no-files-found: error
+
+  release:
+    needs: [build, firmware]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # リリースの作成
+      id-token: write # Sigstore 証明書の取得
+      attestations: write # attestation の保存
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false # 既定の true のままにしない
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Collect assets
+        run: |
+          cp sbom.spdx.json "dist/$BIN-$GITHUB_REF_NAME.spdx.json"
+          cd dist
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - name: Attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.bin
+          sbom-path: sbom.spdx.json
+
+      - name: Create draft release
+        run: |
+          args=(--draft --verify-tag --generate-notes)
+          case "$GITHUB_REF_NAME" in *-*) args+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "${args[@]}" dist/*
+
+      - name: Compare uploaded digests
+        run: |
+          export LC_ALL=C
+          (cd dist && sha256sum -- *) | awk '{print "sha256:" $1 "\t" $2}' | sort > expected.tsv
+          gh release view "$GITHUB_REF_NAME" --json assets \
+            --jq '.assets[] | [.digest, .name] | @tsv' | sort > actual.tsv
+          diff -u expected.tsv actual.tsv
+
+      # ここから先は取り消せない
+      - name: Publish
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false
+
+      - name: Verify published release
+        run: |
+          for i in 1 2 3 4 5; do
+            if gh release verify "$GITHUB_REF_NAME"; then exit 0; fi
+            echo "attempt $i failed; retrying"
+            sleep 5
+          done
+          echo "::error::release attestation not found. Is release immutability enabled?"
+          exit 1
