@@ -65,6 +65,7 @@ jobs:
         with:
           default: true
           buildtargets: ${{ matrix.chip }}
+          github-token: ${{ github.token }} # 無いと API のレート制限で失敗することがある
 
       - name: Install espflash
         run: cargo +stable install espflash --version 4.7.0 --locked
